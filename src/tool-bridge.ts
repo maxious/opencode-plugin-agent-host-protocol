@@ -1,4 +1,9 @@
-import type { IToolDefinition, IToolAnnotations } from "./protocol/state.js";
+import type {
+  IToolDefinition,
+  IToolAnnotations,
+  IAgentInfo,
+  ISessionModelInfo,
+} from "./protocol/state.js";
 import { ToolResultContentType } from "./protocol/state.js";
 
 function ann(overrides?: Partial<IToolAnnotations>): IToolAnnotations {
@@ -182,3 +187,49 @@ export function toolResult(result: unknown): ToolResult | undefined {
   }
   return undefined;
 }
+
+const MODELS: ISessionModelInfo[] = [
+  {
+    id: "anthropic/claude-sonnet-4-5",
+    provider: "anthropic",
+    name: "Claude Sonnet 4.5",
+    maxContextWindow: 200000,
+    supportsVision: true,
+  },
+  {
+    id: "anthropic/claude-haiku-4",
+    provider: "anthropic",
+    name: "Claude Haiku 4",
+    maxContextWindow: 200000,
+    supportsVision: true,
+  },
+  {
+    id: "openai/gpt-4.5",
+    provider: "openai",
+    name: "GPT 4.5",
+    maxContextWindow: 128000,
+    supportsVision: true,
+  },
+  {
+    id: "google/gemini-2-5-pro",
+    provider: "google",
+    name: "Gemini 2.5 Pro",
+    maxContextWindow: 1000000,
+    supportsVision: true,
+  },
+  {
+    id: "opencode/default",
+    provider: "opencode",
+    name: "OpenCode Default",
+    maxContextWindow: 200000,
+    supportsVision: true,
+  },
+];
+
+export const OPENCODE_AGENT: IAgentInfo = {
+  provider: "opencode",
+  displayName: "OpenCode",
+  description:
+    "OpenCode AI coding agent — supports code completion, editing, search, and shell execution",
+  models: MODELS,
+};

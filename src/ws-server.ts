@@ -42,6 +42,7 @@ import {
 } from "./json-rpc.js";
 import { WsClientState } from "./ws-client.js";
 import { SessionManager } from "./session-manager.js";
+import { OPENCODE_AGENT } from "./tool-bridge.js";
 
 const ROOT: URI = "agenthost:/root";
 const REPLAY_CAP = 100;
@@ -121,6 +122,11 @@ export class WsServer {
         }
         return new Response("AHP WebSocket server", { status: 200 });
       },
+    });
+
+    this.dispatchAction({
+      type: ActionType.RootAgentsChanged,
+      agents: [OPENCODE_AGENT],
     });
   }
 

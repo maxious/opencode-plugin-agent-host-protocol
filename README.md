@@ -419,13 +419,23 @@ WsServer (Bun WebSocket)
     - Turn complete → `session/turnComplete`
   - Assign `partId` for markdown/reasoning parts, track for delta targeting
 
-- [ ] **TODO: Handle turn cancellation** (`src/agent-bridge.ts`)
-  - `session/turnCancelled` → abort opencode `SessionPrompt.cancel()`
-  - Clean up in-flight streaming
+### Phase 5: Agent Bridge
 
-- [ ] **TODO: Model selection** (`src/agent-bridge.ts`)
-  - `session/modelChanged` → update opencode session model
-  - Publish available models via `root/agentsChanged`
+- [x] **DONE: `session/turnStarted` → opencode prompt** (`src/ws-server.ts`)
+  - `handleDispatchAction` routes `SessionTurnStarted` → `manager.sendMessage(uri, userMessage, onAction→dispatchAction)`
+  - opencode streams NDJSON → AHP turn lifecycle actions (turnStarted, delta, toolCall\*, turnComplete)
+
+- [x] **DONE: Turn cancellation** (`src/ws-server.ts`, `src/session-manager.ts`)
+  - `session/turnCancelled` → `manager.cancelTurn(uri)` → AbortController.abort()
+
+- [x] **DONE: `root/agentsChanged` announcement** (`src/ws-server.ts`, `src/tool-bridge.ts`)
+  - `WsServer.start()` dispatches `root/agentsChanged` with `[OPENCODE_AGENT]`
+  - `OPENCODE_AGENT` includes 5 models: Claude Sonnet 4.5, Claude Haiku 4, GPT 4.5, Gemini 2.5 Pro, OpenCode Default
+  - Static for now; can be extended to query opencode provider config dynamically
+
+- [x] **DONE: Model selection** (`src/protocol/reducers.ts`)
+  - `session/modelChanged` handled by `sessionReducer` — updates `state.summary.model`
+  - Routed via `manager.applyAction(uri, sessAction)` in `handleDispatchAction`
 
 ### Phase 6: Permission Bridge
 
