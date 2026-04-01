@@ -91,7 +91,10 @@ export class WsServer {
   constructor(port?: number, host?: string, serverUrl?: URL) {
     this.port = port ?? DEFAULT_PORT;
     this.host = host ?? DEFAULT_HOST;
-    this.manager = new SessionManager(serverUrl ?? new URL(DEFAULT_SERVER_URL));
+    this.manager = new SessionManager(
+      serverUrl ?? new URL(DEFAULT_SERVER_URL),
+      (n) => this.broadcastNotification(n),
+    );
   }
 
   start(): void {
@@ -448,6 +451,24 @@ export class WsServer {
         this.bufferEnvelope(env);
         this.broadcastEnvelope(env);
         this.manager.cancelTurn(uri);
+      } else if (t === ActionType.SessionToolCallConfirmed) {
+        const confirmedAction = sessAction as ISessionAction & {
+          type: ActionType.SessionToolCallConfirmed;
+        };
+        const env: IActionEnvelope = {
+          action: sessAction,
+          serverSeq: this.serverSeq,
+          origin,
+        };
+        this.bufferEnvelope(env);
+        this.broadcastEnvelope(env);
+        this.manager.confirmToolCall(
+          uri,
+          confirmedAction.turnId,
+          confirmedAction.toolCallId,
+          confirmedAction.approved,
+          (confirmedAction as { reason?: string }).reason ?? "",
+        );
       } else {
         const env: IActionEnvelope = {
           action: sessAction,

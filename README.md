@@ -439,32 +439,32 @@ WsServer (Bun WebSocket)
 
 ### Phase 6: Permission Bridge
 
-- [ ] **TODO: Map AHP permission flow ↔ opencode permission system**
-  - AHP: `session/permissionRequest` → user approves/denies → `session/toolCallConfirmed`
-  - opencode: `permission.ask` hook → user approves/denies → tool executes or doesn't
+- [x] **DONE: Permission bridge** (`src/permission-bridge.ts`, `src/session-manager.ts`, `src/ws-server.ts`)
+  - `PermissionBridge` class subscribes to opencode SSE event stream (`GET /event`) to intercept `permission.Asked` and `permission.Replied` Bus events
+  - NDJSON `tool-call` event → `bridge.onToolCallStart()` → emits `toolCallStart` + `toolCallReady` (pending-confirmation) immediately (opencode publishes `Permission.Asked` before tool execution begins)
+  - NDJSON `tool-result` event → `bridge.onToolResult()` → emits `toolCallComplete`
+  - SSE `permission.Replied` → `bridge.onPermissionRepliedSSE()` → emits `toolCallConfirmed` (approved/denied) to VSCode, calls `POST /permission/:requestID/reply` to reply to opencode
+  - If tool result arrives before permission reply: buffers result and emits confirmed+complete when reply arrives
+  - `WsServer.handleDispatchAction` routes `session/toolCallConfirmed` → `manager.confirmToolCall()` → `bridge.onVSCodeConfirmed()` → `Permission.reply()` REST call
+  - `SessionManager.confirmToolCall(uri, turnId, toolCallId, approved, reason)` bridges VSCode confirmation → opencode permission reply
 
-  Bridge mapping:
-  - opencode `permission.ask` event → AHP `session/permissionRequest` notification
-  - AHP `session/toolCallConfirmed` (approve) → opencode `Permission.reply(approve)`
-  - AHP `session/toolCallConfirmed` (deny) → opencode `Permission.reply(deny)`
-
-- [ ] **TODO: Permission request → AHP tool state**
-  - When opencode requests permission: emit `session/toolCallReady` with `status: pending-confirmation`
-  - After resolution: emit `session/toolCallComplete` or transition to cancelled
-
-- [ ] **TODO: Permission patterns**
-  - AHP `IToolCallPendingConfirmationState.confirmationTitle` → opencode permission message
-  - AHP `ToolCallConfirmationReason` mapping: `user-action`, `setting`, `not-needed`
+- [x] **DONE: Permission patterns** (`src/permission-bridge.ts`)
+  - `ToolCallConfirmationReason.UserAction` mapped from approved permission replies
+  - `ToolCallCancellationReason.Denied` mapped from rejected permission replies
+  - `confirmationTitle` set to tool name for pending-confirmation UI in VSCode
 
 ### Phase 7: Protocol Notifications
 
-- [ ] **TODO: Broadcast `notify/sessionAdded`**
-  - When opencode creates a new session → broadcast to all connected clients
+- [x] **DONE: `notify/sessionAdded`** (`src/session-manager.ts`, `src/ws-server.ts`)
+  - `SessionManager` constructor accepts `onNotification` callback
+  - `createSession` emits `notify/sessionAdded { summary }` via `onNotification`
+  - `WsServer` passes `broadcastNotification` as the callback
 
-- [ ] **TODO: Broadcast `notify/sessionRemoved`**
-  - When opencode deletes a session → broadcast to all connected clients
+- [x] **DONE: `notify/sessionRemoved`** (`src/session-manager.ts`, `src/ws-server.ts`)
+  - `disposeSession` emits `notify/sessionRemoved { session: uri }` via `onNotification`
+  - Broadcast to all connected clients via `broadcastNotification`
 
-- [ ] **TODO: Broadcast `notify/authRequired`** (future)
+- [ ] **TODO: `notify/authRequired`** (future)
   - When opencode agent requires auth → emit notification
 
 ### Phase 8: Root State

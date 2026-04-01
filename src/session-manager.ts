@@ -2,19 +2,20 @@ import {
   type URI,
   type ISessionState,
   type ISessionSummary,
-  type ITurn,
-  type IActiveTurn,
   type IUserMessage,
-  SessionLifecycle,
   SessionStatus,
-  TurnState,
-  ToolResultContentType,
+  SessionLifecycle,
   ResponsePartKind,
+  ToolCallConfirmationReason,
+  ToolCallCancellationReason,
 } from "./protocol/state.js";
 import type { IStateAction, ISessionAction } from "./protocol/actions.js";
+import type { IProtocolNotification } from "./protocol/notifications.js";
+import { NotificationType } from "./protocol/notifications.js";
 import { ActionType } from "./protocol/actions.js";
 import { sessionReducer } from "./protocol/reducers.js";
 import { OPENCODE_TOOLS } from "./tool-bridge.js";
+import { PermissionBridge } from "./permission-bridge.js";
 
 export class SessionManager {
   private serverUrl: URL;
@@ -22,9 +23,15 @@ export class SessionManager {
   private sessionToUri: Map<string, URI> = new Map();
   private sessions: Map<URI, ISessionState> = new Map();
   private activePrompts: Map<URI, AbortController> = new Map();
+  private activeBridges: Map<URI, PermissionBridge> = new Map();
+  private onNotification?: (n: IProtocolNotification) => void;
 
-  constructor(serverUrl: URL) {
+  constructor(
+    serverUrl: URL,
+    onNotification?: (n: IProtocolNotification) => void,
+  ) {
     this.serverUrl = serverUrl;
+    this.onNotification = onNotification;
   }
 
   private async request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -88,6 +95,10 @@ export class SessionManager {
       session: uri,
       tools: OPENCODE_TOOLS,
     });
+    this.onNotification?.({
+      type: NotificationType.SessionAdded,
+      summary,
+    });
   }
 
   async disposeSession(uri: URI): Promise<void> {
@@ -103,6 +114,10 @@ export class SessionManager {
       ctrl.abort();
       this.activePrompts.delete(uri);
     }
+    this.onNotification?.({
+      type: NotificationType.SessionRemoved,
+      session: uri,
+    });
   }
 
   async listSessions(): Promise<ISessionSummary[]> {
@@ -128,7 +143,7 @@ export class SessionManager {
     uri: URI,
     _before?: string,
     limit?: number,
-  ): Promise<{ turns: ITurn[]; hasMore: boolean }> {
+  ): Promise<{ turns: Array<unknown>; hasMore: boolean }> {
     const sessionID = this.uriToSession.get(uri);
     if (!sessionID) return { turns: [], hasMore: false };
 
@@ -140,7 +155,7 @@ export class SessionManager {
       }>
     >(path);
 
-    const turns: ITurn[] = [];
+    const turns = [];
     for (const msg of messages) {
       if (msg.info.role !== "user") continue;
       turns.push({
@@ -148,7 +163,7 @@ export class SessionManager {
         userMessage: { text: "" },
         responseParts: [],
         usage: undefined,
-        state: TurnState.Complete,
+        state: "complete",
       });
     }
 
@@ -178,13 +193,6 @@ export class SessionManager {
 
     const assistantTurnId = crypto.randomUUID();
 
-    const activeTurn: IActiveTurn = {
-      id: assistantTurnId,
-      userMessage,
-      responseParts: [],
-      usage: undefined,
-    };
-
     const cur = this.sessions.get(uri);
     if (cur) {
       this.sessions.set(uri, {
@@ -194,7 +202,12 @@ export class SessionManager {
           status: SessionStatus.InProgress,
           modifiedAt: Date.now(),
         },
-        activeTurn,
+        activeTurn: {
+          id: assistantTurnId,
+          userMessage,
+          responseParts: [],
+          usage: undefined,
+        },
       });
     }
 
@@ -204,6 +217,19 @@ export class SessionManager {
       turnId: assistantTurnId,
       userMessage,
     });
+
+    const bridge = new PermissionBridge(this.serverUrl, {
+      action: onAction,
+      replyPermission: async (requestID, reply) => {
+        await this.request(`/permission/${requestID}/reply`, {
+          method: "POST",
+          body: JSON.stringify({ reply }),
+        });
+      },
+    });
+
+    bridge.start();
+    this.activeBridges.set(uri, bridge);
 
     try {
       const resp = await fetch(
@@ -227,7 +253,6 @@ export class SessionManager {
       let buffer = "";
 
       let currentPartId = "";
-      let currentToolCallId = "";
 
       while (true) {
         const { done, value } = await reader.read();
@@ -282,50 +307,16 @@ export class SessionManager {
                 this.applyAction(uri, reasoningAction as ISessionAction);
                 onAction(reasoningAction);
               } else if (part.tool) {
-                currentToolCallId = part.tool.toolCallId;
-                const startAction: IStateAction = {
-                  type: ActionType.SessionToolCallStart,
-                  session: uri,
-                  turnId: assistantTurnId,
-                  toolCallId: currentToolCallId,
-                  toolName: part.tool.name,
-                  displayName: part.tool.name,
-                };
-                this.applyAction(uri, startAction as ISessionAction);
-                onAction(startAction);
-              } else if (part.toolResult && currentToolCallId) {
-                const readyAction: IStateAction = {
-                  type: ActionType.SessionToolCallReady,
-                  session: uri,
-                  turnId: assistantTurnId,
-                  toolCallId: currentToolCallId,
-                  invocationMessage: "",
-                };
-                this.applyAction(uri, readyAction as ISessionAction);
-                onAction(readyAction);
-
-                const toolResultContent = part.toolResult.result
-                  ? [
-                      {
-                        type: ToolResultContentType.Text as const,
-                        text: part.toolResult.result,
-                      },
-                    ]
-                  : undefined;
-
-                const completeAction: IStateAction = {
-                  type: ActionType.SessionToolCallComplete,
-                  session: uri,
-                  turnId: assistantTurnId,
-                  toolCallId: currentToolCallId,
-                  result: {
-                    success: true,
-                    pastTenseMessage: "Tool executed",
-                    content: toolResultContent,
-                  },
-                };
-                this.applyAction(uri, completeAction as ISessionAction);
-                onAction(completeAction);
+                bridge.onToolCallStart(
+                  uri,
+                  assistantTurnId,
+                  part.tool.toolCallId,
+                  part.tool.name,
+                );
+              } else if (part.toolResult) {
+                bridge.onToolResult(uri, part.toolResult.toolCallId, {
+                  output: part.toolResult.result,
+                });
               }
             }
           } catch {}
@@ -350,9 +341,13 @@ export class SessionManager {
           error: { errorType: "unknown", message: errMsg },
         });
       }
+      bridge.stop();
+      this.activeBridges.delete(uri);
+      this.activePrompts.delete(uri);
       return;
     } finally {
-      this.activePrompts.delete(uri);
+      bridge.stop();
+      this.activeBridges.delete(uri);
     }
 
     const final = this.sessions.get(uri);
@@ -380,6 +375,32 @@ export class SessionManager {
     if (ctrl) {
       ctrl.abort();
       this.activePrompts.delete(uri);
+    }
+    const bridge = this.activeBridges.get(uri);
+    if (bridge) {
+      bridge.stop();
+      this.activeBridges.delete(uri);
+    }
+  }
+
+  confirmToolCall(
+    uri: URI,
+    turnId: string,
+    toolCallId: string,
+    approved: boolean,
+    reason: string,
+  ): void {
+    const bridge = this.activeBridges.get(uri);
+    if (bridge) {
+      bridge.onVSCodeConfirmed(
+        uri,
+        turnId,
+        toolCallId,
+        approved,
+        (approved ? reason : reason) as
+          | ToolCallConfirmationReason
+          | ToolCallCancellationReason,
+      );
     }
   }
 
