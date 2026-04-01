@@ -218,23 +218,24 @@ Tool call statuses:
 
 ```
 src/
-├── index.ts                    # Plugin entry — re-exports protocol + WsServer/createServer
-├── plugin.ts                   # AgentHostPlugin — starts WsServer on load
+├── index.ts                    # Re-exports protocol types + WsServer/createServer
+├── plugin.ts                   # opencode plugin entry — starts WsServer on load
 ├── opencode-plugin.ts           # Local stub types matching opencode PluginInput/Hooks
+├── tool-bridge.ts               # Static IToolDefinition[] for built-in opencode tools
+├── json-rpc.ts                  # JSON-RPC 2.0 codec
+├── ws-client.ts                 # WsClientState: write-ahead reconciliation
+├── session-manager.ts           # SessionManager: bridges AHP sessions ↔ opencode REST API
+└── ws-server.ts                 # WsServer: Bun WebSocket, request routing
 ├── protocol/
-│   ├── index.ts               # Barrel re-export
-│   ├── state.ts               # All AHP state types (ported from VSCode)
-│   ├── actions.ts             # ActionType enum + 25+ action interfaces
-│   ├── commands.ts            # JSON-RPC command params/results
-│   ├── notifications.ts       # Protocol notifications
-│   ├── errors.ts             # Error codes (-32001 through -32007)
-│   ├── messages.ts            # JSON-RPC message unions + type guards
-│   ├── reducers.ts           # Pure rootReducer + sessionReducer
-│   └── capabilities.ts       # PROTOCOL_VERSION = 1, capabilitiesForVersion()
-├── json-rpc.ts               # JSON-RPC 2.0 codec: parse, serializeResponse/Error/Notification
-├── ws-client.ts              # WsClientState: write-ahead reconciliation, dual confirmed/optimistic state
-├── session-manager.ts        # SessionManager: bridges AHP sessions ↔ opencode REST API, NDJSON streaming
-└── ws-server.ts              # WsServer: Bun WebSocket, request routing, action broadcast
+│   ├── index.ts
+│   ├── state.ts
+│   ├── actions.ts
+│   ├── commands.ts
+│   ├── notifications.ts
+│   ├── errors.ts
+│   ├── messages.ts
+│   ├── reducers.ts
+│   └── capabilities.ts
 
 tests/                        # (Phase 11)
 ```
@@ -366,27 +367,26 @@ WsServer (Bun WebSocket)
 
 ### Phase 4: Tool Bridge
 
-- [ ] **TODO: Map opencode tools → AHP tools** (`src/tool-bridge.ts`)
-  - Convert opencode `ToolDefinition` (Zod-based) → AHP `IToolDefinition`
-  - Map `bash` → `{ name: "bash", toolKind: "terminal", ... }`
-  - Map `read` → `{ name: "read", ... }`
-  - Map `write` → `{ name: "write", ... }`
-  - Map `edit` → `{ name: "edit", ... }`
-  - Map `grep` → `{ name: "grep", ... }`
-  - Map `glob` → `{ name: "glob", ... }`
-  - Include `inputSchema` JSON Schema from tool definition
-  - Add `_meta.toolKind: "terminal"` for shell tools
+- [x] **DONE: Static tool definitions** (`src/tool-bridge.ts`)
+  - `OPENCODE_TOOLS: IToolDefinition[]` — hardcoded AHP definitions for all built-in opencode tools: `bash`, `read`, `write`, `edit`, `grep`, `glob`
+  - Full `inputSchema` with properties, descriptions for each parameter
+  - `annotations` — `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`
+  - `_meta.toolKind: "terminal"` for bash
+  - `toolResult()` helper — maps opencode tool output (`{ output: string }`) to AHP `ToolResultContentType.Text`
 
-- [ ] **TODO: Expose opencode tools as AHP server tools**
-  - Call `Plugin.list()` to get registered hooks
-  - Extract tool definitions from `hooks.tool` map
-  - Publish via `session/serverToolsChanged` action
+- [x] **DONE: Emit `session/serverToolsChanged` on session creation** (`src/session-manager.ts`)
+  - `createSession` now includes `serverTools: OPENCODE_TOOLS` in initial `ISessionState`
+  - After `session/ready`, emits `session/serverToolsChanged` with full tool list via `onAction` callback
 
-- [ ] **TODO: Handle tool call lifecycle from opencode** (`src/tool-bridge.ts`)
-  - Subscribe to opencode `tool.execute.before` → emit `session/toolCallStart` + `session/toolCallDelta` actions
-  - Subscribe to opencode `tool.execute.after` → emit `session/toolCallReady` + `session/toolComplete` actions
-  - Handle `ToolCallStatus` state transitions per reducer
-  - Map opencode tool result → AHP `IToolResult` (text content, binary, file edits)
+- [x] **DONE: Plugin entry point** (`src/plugin.ts`)
+  - Exports default `plugin(input: PluginInput)` function
+  - Starts `WsServer` on port from `OPENCODE_AHP_PORT` env (default 4097), host from `OPENCODE_AHP_HOST` (default localhost)
+  - Passes `input.serverUrl` as `serverUrl` to `createServer()` so `SessionManager` can reach opencode REST API
+  - Returns `Hooks` with `unload()` to stop server on plugin unload
+
+- [ ] **TODO: Dynamic tool discovery** (`src/tool-bridge.ts`)
+  - Tool definitions currently hardcoded; should use opencode's `ToolRegistry` when plugin runs inside opencode process
+  - Map opencode Zod-based `Tool.Def.parameters` → AHP `inputSchema` using `zod-to-json-schema`
 
 - [ ] **TODO: Client-provided tools** (`src/tool-bridge.ts`)
   - Track `ISessionActiveClient` (which client is providing tools)
@@ -394,6 +394,11 @@ WsServer (Bun WebSocket)
   - Handle `session/activeClientToolsChanged` (client updates its tools)
   - When a client tool is called: emit `session/toolCallStart` with `toolClientId`
   - Route tool execution to the owning client (VSCode)
+
+- [ ] **TODO: Permission bridge** (`src/tool-bridge.ts`)
+  - opencode `permission.ask` hook → AHP `session/toolCallReady` (pending-confirmation)
+  - AHP `session/toolCallConfirmed` → opencode permission resolution
+  - `session/toolResultConfirmed` → transition to completed
 
 ### Phase 5: Agent Bridge
 

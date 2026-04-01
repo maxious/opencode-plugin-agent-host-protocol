@@ -1,16 +1,20 @@
-import type { Plugin } from "./opencode-plugin.js";
-import { WsServer } from "./ws-server.js";
+import type { Plugin, PluginInput } from "./opencode-plugin.js";
+import { createServer } from "./index.js";
 
-let server: WsServer | undefined;
+let server: ReturnType<typeof createServer> | undefined;
 
-export const AgentHostPlugin: Plugin = async (_input) => {
-  const port = 4097;
-  const host = "localhost";
+const plugin: Plugin = async (input: PluginInput) => {
+  const host = process.env["OPENCODE_AHP_HOST"] ?? "localhost";
+  const port = parseInt(process.env["OPENCODE_AHP_PORT"] ?? "4097", 10);
+  const serverUrl = input.serverUrl;
 
-  server = new WsServer(port, host);
-  server.start();
+  server = createServer(port, host, serverUrl);
 
-  return {};
+  return {
+    async unload() {
+      server?.stop();
+    },
+  };
 };
 
-export { WsServer };
+export default plugin;

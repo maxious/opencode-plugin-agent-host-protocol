@@ -7,6 +7,7 @@ export interface PluginInput {
 }
 
 export interface Hooks {
+  unload?(): Promise<void>;
   event?: (input: { event: unknown }) => Promise<void>;
   config?: (input: Record<string, unknown>) => Promise<void>;
   tool?: Record<string, ToolDefinition>;

@@ -14,6 +14,7 @@ import {
 import type { IStateAction, ISessionAction } from "./protocol/actions.js";
 import { ActionType } from "./protocol/actions.js";
 import { sessionReducer } from "./protocol/reducers.js";
+import { OPENCODE_TOOLS } from "./tool-bridge.js";
 
 export class SessionManager {
   private serverUrl: URL;
@@ -77,10 +78,16 @@ export class SessionManager {
       summary,
       lifecycle: SessionLifecycle.Ready,
       turns: [],
+      serverTools: OPENCODE_TOOLS,
     };
 
     this.sessions.set(uri, state);
     onAction({ type: ActionType.SessionReady, session: uri });
+    onAction({
+      type: ActionType.SessionServerToolsChanged,
+      session: uri,
+      tools: OPENCODE_TOOLS,
+    });
   }
 
   async disposeSession(uri: URI): Promise<void> {
