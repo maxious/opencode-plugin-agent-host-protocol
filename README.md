@@ -345,11 +345,16 @@ WsServer (Bun WebSocket)
 - [x] **DONE: Browse directory** (`src/session-manager.ts`)
   - `browseDirectory(dirUri)` → opencode `/fs/directory` API → `{ entries: { name, type }[] }`
 
-- [ ] **TODO: Wire SessionManager into WsServer** (`src/ws-server.ts`)
-  - `WsServer` currently manages sessions in its own `sessions: Map<URI, ISessionState>` (in-memory)
-  - `handleCreateSession` / `handleDisposeSession` / `handleListSessions` / `handleFetchTurns` must call `SessionManager` methods instead
-  - `SessionManager` must be instantiated in `WsServer` constructor and passed in
-  - `onAction` callback from `createSession`/`sendMessage` must call `this.dispatchAction()` to broadcast to subscribed clients
+- [x] **DONE: Wire SessionManager into WsServer** (`src/ws-server.ts`)
+  - `WsServer` constructor accepts `serverUrl: URL` (defaults to `http://localhost:3000`), instantiates `SessionManager`
+  - `handleCreateSession` → `manager.createSession()` with `onAction` callback → `this.dispatchAction()`
+  - `handleDisposeSession` → `manager.disposeSession()`
+  - `handleListSessions` → `manager.listSessions()`
+  - `handleFetchTurns` → `manager.fetchTurns()`
+  - `handleBrowseDirectory` → `manager.browseDirectory()`
+  - `handleDispatchAction` routes: `session/turnStarted` → `manager.sendMessage()`, `session/turnCancelled` → `manager.cancelTurn()`, other session actions → `manager.applyAction()`
+  - `stateFor(resource)` → delegates to `manager.getSessionState()` for session resources
+  - `WsServer` no longer maintains its own `sessions: Map` — all session state lives in `SessionManager`
 
 - [ ] **TODO: Implement `fetchContent`** (`src/session-manager.ts`)
   - Resolve `ContentRef` URIs (e.g. `opencode:/<uuid>/content/<id>`)
