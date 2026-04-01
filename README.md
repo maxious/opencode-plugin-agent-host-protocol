@@ -1,0 +1,572 @@
+# opencode-agent-host-protocol
+
+An [opencode](https://opencode.ai) plugin that implements the **VSCode Agent Host Protocol (AHP)** over WebSocket, allowing VSCode's AI Customization view to use opencode as a backend agent.
+
+> **Status**: Not implemented. This README is the full specification and TODO list.
+
+## What this does
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                         VSCode (AI Customization View)               │
+│                                                                      │
+│   AI Chat UI  ──WebSocket JSON-RPC──→  opencode-agent-host plugin   │
+│                              ↕                                     │
+│                    AHP Protocol (state/actions)                      │
+│                              ↕                                     │
+│                         opencode                                    │
+│                   (sessions, tools, LLM)                            │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+VSCode connects via WebSocket, creates sessions, sends messages, and receives streaming responses — all through the AHP state machine. opencode runs the actual agent loop (LLM calls, tool execution, permissions).
+
+## Protocol Reference
+
+This plugin implements [VSCode's Agent Host Protocol v1](https://github.com/microsoft/vscode/tree/main/src/vs/platform/agentHost/common/state).
+
+### Core Concepts
+
+- **State tree**: Immutable, Redux-like state mutated exclusively by actions flowing through pure reducers
+- **Sessions**: URI-addressed state objects (e.g. `opencode:/<uuid>`)
+- **Actions**: Discriminated union state mutations. Some are server-only, some are client-dispatchable
+- **Write-ahead**: Clients optimistically apply their own actions locally, reconcile when server echoes back
+- **Notifications**: Ephemeral broadcasts (sessionAdded, sessionRemoved) not stored in state
+
+### URI Schemes
+
+| URI                | Description                                   |
+| ------------------ | --------------------------------------------- |
+| `agenthost:/root`  | Root state: available agents and their models |
+| `opencode:/<uuid>` | Per-session state                             |
+
+### State Types
+
+```typescript
+// Root state (subscribed at agenthost:/root)
+interface IRootState {
+  agents: IAgentInfo[];
+  activeSessions?: number;
+}
+
+interface IAgentInfo {
+  provider: string; // e.g. "opencode"
+  displayName: string;
+  description: string;
+  models: ISessionModelInfo[];
+  protectedResources?: IProtectedResourceMetadata[];
+  customizations?: ICustomizationRef[];
+}
+
+interface ISessionModelInfo {
+  id: string;
+  provider: string;
+  name: string;
+  maxContextWindow?: number;
+  supportsVision?: boolean;
+  policyState?: PolicyState;
+}
+
+// Session state (subscribed at opencode:/<uuid>)
+interface ISessionState {
+  summary: ISessionSummary;
+  lifecycle: "creating" | "ready" | "creationFailed";
+  creationError?: IErrorInfo;
+  serverTools?: IToolDefinition[]; // tools opencode provides
+  activeClient?: ISessionActiveClient; // tools the client (VSCode) provides
+  workingDirectory?: URI;
+  turns: ITurn[]; // completed turns
+  activeTurn?: IActiveTurn; // in-progress turn
+  steeringMessage?: IPendingMessage;
+  queuedMessages?: IPendingMessage[];
+  customizations?: ISessionCustomization[];
+}
+
+interface ISessionSummary {
+  resource: URI;
+  provider: string;
+  title: string;
+  status: "idle" | "in-progress" | "error";
+  createdAt: number;
+  modifiedAt: number;
+  model?: string;
+  workingDirectory?: URI;
+}
+```
+
+### Tool Call State Machine
+
+```
+LM streams params
+      ↓
+[streaming] ──────────→ [pending-confirmation] ←──── user denies
+      ↓                      ↓
+      │                      ↓ user approves
+      ↓                      ↓
+[pending-confirmation] ───→ [running] ────→ [completed]
+      ↑                           ↓
+      └─────── mid-exec perm ────┘
+
+Also: [running] → [pending-result-confirmation] → [completed]
+      [any] → [cancelled] (user denies / turn cancelled)
+```
+
+Tool call statuses:
+
+- `streaming` — LM streaming parameters
+- `pending-confirmation` — awaiting user approval
+- `running` — executing
+- `pending-result-confirmation` — result needs user approval
+- `completed` — finished successfully
+- `cancelled` — aborted
+
+### Actions (25 total)
+
+**Client-dispatchable** (client sends `dispatchAction` notification):
+| Action | Effect |
+|--------|--------|
+| `session/turnStarted` | Start a new turn (send message) |
+| `session/permissionResolved` | Approve/deny a tool call |
+| `session/turnCancelled` | Abort in-progress turn |
+| `session/modelChanged` | Change selected model |
+| `session/titleChanged` | Rename session |
+| `session/activeClientChanged` | Claim/release active client role |
+| `session/activeClientToolsChanged` | Update client's tool list |
+| `session/pendingMessageSet` | Set steering/queued message |
+| `session/pendingMessageRemoved` | Remove pending message |
+| `session/queuedMessagesReordered` | Reorder queued messages |
+| `session/customizationToggled` | Toggle a customization |
+
+**Server-only** (server dispatches, client observes):
+| Action | When |
+|--------|------|
+| `root/agentsChanged` | Agent list changed |
+| `session/ready` | Session initialized |
+| `session/creationFailed` | Session init failed |
+| `session/delta` | Streaming text chunk |
+| `session/responsePart` | Structured content (markdown, contentRef, toolCall, reasoning) |
+| `session/toolCallStart` | Tool call began |
+| `session/toolCallDelta` | Tool call params streaming |
+| `session/toolCallReady` | Tool call params complete |
+| `session/toolComplete` | Tool execution finished |
+| `session/toolResultConfirmed` | User approved/denied tool result |
+| `session/turnComplete` | Turn finished |
+| `session/error` | Error during turn |
+| `session/usage` | Token usage report |
+| `session/reasoning` | Reasoning text chunk |
+| `session/serverToolsChanged` | Server's tool list changed |
+| `session/customizationsChanged` | Customizations changed |
+
+### Notifications (ephemeral, not stored in state)
+
+| Type                    | Payload              |
+| ----------------------- | -------------------- |
+| `notify/sessionAdded`   | `ISessionSummary`    |
+| `notify/sessionRemoved` | `session: URI`       |
+| `notify/authRequired`   | `resource`, `reason` |
+
+### Commands (JSON-RPC requests)
+
+| Command           | Params                                                   | Result                                                                 |
+| ----------------- | -------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `initialize`      | `{ protocolVersion, clientId, initialSubscriptions? }`   | `{ protocolVersion, serverSeq, snapshots[], defaultDirectory? }`       |
+| `reconnect`       | `{ clientId, lastSeenServerSeq, subscriptions }`         | `{ type: "replay", actions[] }` or `{ type: "snapshot", snapshots[] }` |
+| `subscribe`       | `{ resource: URI }`                                      | `{ snapshot: ISnapshot }`                                              |
+| `unsubscribe`     | `{ resource: URI }`                                      | — (notification)                                                       |
+| `createSession`   | `{ session: URI, provider?, model?, workingDirectory? }` | `null`                                                                 |
+| `disposeSession`  | `{ session: URI }`                                       | `null`                                                                 |
+| `listSessions`    | `{ filter? }`                                            | `{ items: ISessionSummary[] }`                                         |
+| `fetchTurns`      | `{ session, before?, limit? }`                           | `{ turns: ITurn[], hasMore }`                                          |
+| `fetchContent`    | `{ uri, encoding? }`                                     | `{ data, encoding, contentType? }`                                     |
+| `writeFile`       | `{ uri, data, encoding, contentType?, createOnly? }`     | `{}`                                                                   |
+| `browseDirectory` | `{ uri }`                                                | `{ entries: { name, type }[] }`                                        |
+| `authenticate`    | `{ resource, token }`                                    | `{}`                                                                   |
+
+### JSON-RPC 2.0 Message Types
+
+```typescript
+// Request
+{ "jsonrpc": "2.0", "id": 1, "method": "subscribe", "params": { "resource": "opencode:/abc" } }
+
+// Response
+{ "jsonrpc": "2.0", "id": 1, "result": { "snapshot": { "resource": "...", "state": {...}, "fromSeq": 5 } } }
+{ "jsonrpc": "2.0", "id": 2, "error": { "code": -32001, "message": "Session not found" } }
+
+// Server → client notification
+{ "jsonrpc": "2.0", "method": "action", "params": { "envelope": { "action": {...}, "serverSeq": 6, "origin": undefined } } }
+{ "jsonrpc": "2.0", "method": "notification", "params": { "notification": { "type": "notify/sessionAdded", "summary": {...} } } }
+
+// Client → server notification (fire-and-forget)
+{ "jsonrpc": "2.0", "method": "dispatchAction", "params": { "clientSeq": 1, "action": {...} } }
+```
+
+### Error Codes
+
+| Code     | Name                       | Meaning                                  |
+| -------- | -------------------------- | ---------------------------------------- |
+| `-32700` | ParseError                 | Invalid JSON                             |
+| `-32603` | InternalError              | Server error                             |
+| `-32001` | SessionNotFound            | URI doesn't exist                        |
+| `-32002` | ProviderNotFound           | Unknown agent provider                   |
+| `-32003` | SessionAlreadyExists       | URI already created                      |
+| `-32004` | TurnInProgress             | Can't start new turn while one is active |
+| `-32005` | UnsupportedProtocolVersion | Client/server version mismatch           |
+| `-32006` | ContentNotFound            | ContentRef URI not found                 |
+| `-32007` | AuthRequired               | No token for protected resource          |
+
+## File Structure
+
+```
+src/
+├── index.ts                    # Plugin entry — re-exports protocol + WsServer/createServer
+├── plugin.ts                   # AgentHostPlugin — starts WsServer on load
+├── opencode-plugin.ts           # Local stub types matching opencode PluginInput/Hooks
+├── protocol/
+│   ├── index.ts               # Barrel re-export
+│   ├── state.ts               # All AHP state types (ported from VSCode)
+│   ├── actions.ts             # ActionType enum + 25+ action interfaces
+│   ├── commands.ts            # JSON-RPC command params/results
+│   ├── notifications.ts       # Protocol notifications
+│   ├── errors.ts             # Error codes (-32001 through -32007)
+│   ├── messages.ts            # JSON-RPC message unions + type guards
+│   ├── reducers.ts           # Pure rootReducer + sessionReducer
+│   └── capabilities.ts       # PROTOCOL_VERSION = 1, capabilitiesForVersion()
+├── json-rpc.ts               # JSON-RPC 2.0 codec: parse, serializeResponse/Error/Notification
+├── ws-client.ts              # WsClientState: write-ahead reconciliation, dual confirmed/optimistic state
+└── ws-server.ts             # WsServer: Bun WebSocket, request routing, action broadcast
+
+tests/                        # (Phase 11)
+```
+
+## Architecture
+
+```
+WsServer (Bun WebSocket)
+    │
+    ├── WsClient[]  (one per connected VSCode instance)
+    │       │
+    │       └── SessionClientState (write-ahead reconciliation)
+    │               │
+    │               └── protocolReducer(state, action) → newState
+    │
+SessionManager
+    │
+    ├── opencode sessions ↔ AHP sessions
+    ├── opencode tools → AHP IToolDefinition
+    └── opencode prompt loop ↔ AHP turn lifecycle
+```
+
+## TODO List
+
+### Phase 1: Protocol Foundation ✅
+
+- [x] **DONE: Port protocol types** (`src/protocol/state.ts`)
+  - All types ported: `URI`, `StringOrMarkdown`, `IRootState`, `ISessionState`, `ITurn`, `IActiveTurn`, `IUserMessage`, `IToolCallState` (all 6 variants), `IToolDefinition`, `IToolResult`, `IToolResultContent`, `IAgentInfo`, `ISessionModelInfo`, `IErrorInfo`, `IUsageInfo`, `IContentRef`, `ISnapshot`, `IPendingMessage`, `ISessionActiveClient`, `ISessionCustomization`, `ICustomizationRef`, `Icon`, `IProtectedResourceMetadata`
+  - All enums ported: `SessionLifecycle`, `SessionStatus`, `TurnState`, `ToolCallStatus`, `ToolCallConfirmationReason`, `ToolCallCancellationReason`, `ResponsePartKind`, `PendingMessageKind`, `PolicyState`, `CustomizationStatus`, `AttachmentType`, `ToolResultContentType`
+- [x] **DONE: Port protocol actions** (`src/protocol/actions.ts`)
+  - `ActionType` enum (25 action types)
+  - All action interfaces, `IActionEnvelope`, `IActionOrigin`
+  - Discriminated unions: `IStateAction`, `ISessionAction`, `IRootAction`, `IClientSessionAction`, `IServerSessionAction`
+  - `CLIENT_DISPATCHABLE` map, `isClientDispatchable()`, `isRootAction()`, `isSessionAction()`
+- [x] **DONE: Port protocol commands** (`src/protocol/commands.ts`)
+  - All command params/results: `IInitializeParams/Result`, `IReconnectParams/Result`, `ISubscribeParams/Result`, `ICreateSessionParams`, `IDisposeSessionParams`, `IListSessionsParams/Result`, `IFetchTurnsParams/Result`, `IFetchContentParams/Result`, `IWriteFileParams/Result`, `IBrowseDirectoryParams/Result`, `IAuthenticateParams/Result`
+  - `ReconnectResultType` enum, `ContentEncoding` enum, `ICommandMap`
+- [x] **DONE: Port protocol notifications** (`src/protocol/notifications.ts`)
+  - `NotificationType` enum, `ISessionAddedNotification`, `ISessionRemovedNotification`, `IAuthRequiredNotification`, `AuthRequiredReason` enum, `IProtocolNotification`
+- [x] **DONE: Port protocol messages** (`src/protocol/messages.ts`)
+  - JSON-RPC base types, `ICommandMap`, `IClientNotificationMap`, `IServerNotificationMap`, all message unions
+  - Type guards: `isJsonRpcRequest()`, `isJsonRpcNotification()`, `isJsonRpcResponse()`
+- [x] **DONE: Port protocol errors** (`src/protocol/errors.ts`)
+  - `AhpErrorCodes` / `JsonRpcErrorCodes` enums, all error code constants
+- [x] **DONE: Port protocol reducers** (`src/protocol/reducers.ts`)
+  - `rootReducer()` and `sessionReducer()` with exhaustive switch statements
+  - Helper functions: `endTurn()`, `updateToolCallInParts()`, `updateResponsePart()`, `softAssertNever()`
+- [x] **DONE: Port protocol capabilities** (`src/protocol/capabilities.ts`)
+  - `PROTOCOL_VERSION = 1`, `MIN_PROTOCOL_VERSION = 1`, `ProtocolCapabilities`, `capabilitiesForVersion()`
+- [x] **DONE: Port client-side state** (`src/ws-client.ts`)
+  - `WsClientState` class with write-ahead reconciliation
+  - `confirmedState`/`optimisticState` dual state, `pendingActions[]` queue
+  - `handleSnapshot()`, `applyAction()`, `receiveEnvelope()`, `receiveNotification()`
+  - `actionReplay[]` buffer (cap 100) for reconnection
+
+### Phase 2: WebSocket Server ✅
+
+- [x] **DONE: Implement WebSocket server** (`src/ws-server.ts`)
+  - Bun's native WebSocket API (`Bun.serve`), configurable port (default 4097)
+  - Multiple client connections, JSON-RPC 2.0 framing
+  - Request routing, action notifications, graceful disconnections
+- [x] **DONE: Implement JSON-RPC codec** (`src/json-rpc.ts`)
+  - `parse()` — parse string/ArrayBuffer → `IProtocolMessage | IJsonRpcErrorResponse`
+  - `serializeResponse()`, `serializeError()`, `serializeNotification()`
+  - `validateRequest()` — method lookup in `ICommandMap` keys
+- [x] **DONE: Implement initialize handshake** (`src/ws-server.ts`)
+  - Protocol version validation, `UnsupportedProtocolVersion` (-32005) error
+  - `serverSeq` generation, root state snapshots for `initialSubscriptions`
+  - Client ID registration
+- [x] **DONE: Implement reconnect** (`src/ws-server.ts`)
+  - Gap ≤ 100 → `replay` result with buffered actions
+  - Gap > 100 → `snapshot` result with fresh snapshots
+- [x] **DONE: Implement subscribe/unsubscribe** (`src/ws-server.ts`)
+  - `subscribe` → snapshot with `fromSeq`, subscription tracking
+  - `unsubscribe` → remove from subscriptions
+  - Actions routed to subscribed clients only
+- [x] **DONE: Implement action dispatch validation** (`src/ws-server.ts`)
+  - `isClientDispatchable()` validation, `serverSeq` attachment
+  - Echo back to originating client for write-ahead confirmation
+- [x] **DONE: Implement server sequence tracking** (`src/ws-server.ts`)
+  - Monotonic `serverSeq`, `replayBuffer[]` (cap 100), `fromSeq` in snapshots
+
+### Phase 3: Session Management
+
+- [ ] **TODO: Implement session manager** (`src/session-manager.ts`)
+  - Create/destroy AHP sessions
+  - Map AHP session URI ↔ opencode session ID
+  - Maintain per-session state (root state, subscription set)
+  - Track `lifecycle: 'creating' | 'ready' | 'creationFailed'`
+  - Implement `createSession` command: create opencode session, emit `session/ready`
+  - Implement `disposeSession` command: close opencode session
+  - Implement `listSessions` command: query opencode sessions
+  - Broadcast `notify/sessionAdded` / `notify/sessionRemoved`
+
+- [ ] **TODO: Map opencode session → AHP session state**
+  - Convert opencode `Session.Info` → `ISessionSummary`
+  - Map opencode messages → AHP turns
+  - Map opencode tool results → AHP `IToolCallCompletedState`
+  - Handle turn streaming ( SSE → AHP delta actions)
+
+- [ ] **TODO: Implement `fetchTurns`** (`src/session-manager.ts`)
+  - Query opencode `Session.messages()`
+  - Convert to AHP `ITurn[]` format
+  - Support `before` cursor + `limit` pagination
+
+- [ ] **TODO: Implement `fetchContent`** (`src/session-manager.ts`)
+  - Resolve `ContentRef` URIs (e.g. `opencode:/<uuid>/content/<id>`)
+  - Return content bytes with encoding
+
+- [ ] **TODO: Implement `writeFile`** (`src/session-manager.ts`)
+  - Write content to opencode workspace filesystem
+  - Validate URI is within session's working directory
+
+- [ ] **TODO: Implement `browseDirectory`** (`src/session-manager.ts`)
+  - List directory entries for session working directory
+  - Return `{ entries: { name, type: 'file' | 'directory' }[] }`
+
+### Phase 4: Tool Bridge
+
+- [ ] **TODO: Map opencode tools → AHP tools** (`src/tool-bridge.ts`)
+  - Convert opencode `ToolDefinition` (Zod-based) → AHP `IToolDefinition`
+  - Map `bash` → `{ name: "bash", toolKind: "terminal", ... }`
+  - Map `read` → `{ name: "read", ... }`
+  - Map `write` → `{ name: "write", ... }`
+  - Map `edit` → `{ name: "edit", ... }`
+  - Map `grep` → `{ name: "grep", ... }`
+  - Map `glob` → `{ name: "glob", ... }`
+  - Include `inputSchema` JSON Schema from tool definition
+  - Add `_meta.toolKind: "terminal"` for shell tools
+
+- [ ] **TODO: Expose opencode tools as AHP server tools**
+  - Call `Plugin.list()` to get registered hooks
+  - Extract tool definitions from `hooks.tool` map
+  - Publish via `session/serverToolsChanged` action
+
+- [ ] **TODO: Handle tool call lifecycle from opencode** (`src/tool-bridge.ts`)
+  - Subscribe to opencode `tool.execute.before` → emit `session/toolCallStart` + `session/toolCallDelta` actions
+  - Subscribe to opencode `tool.execute.after` → emit `session/toolCallReady` + `session/toolComplete` actions
+  - Handle `ToolCallStatus` state transitions per reducer
+  - Map opencode tool result → AHP `IToolResult` (text content, binary, file edits)
+
+- [ ] **TODO: Client-provided tools** (`src/tool-bridge.ts`)
+  - Track `ISessionActiveClient` (which client is providing tools)
+  - Handle `session/activeClientChanged` (client claims active role)
+  - Handle `session/activeClientToolsChanged` (client updates its tools)
+  - When a client tool is called: emit `session/toolCallStart` with `toolClientId`
+  - Route tool execution to the owning client (VSCode)
+
+### Phase 5: Agent Bridge
+
+- [ ] **TODO: Map AHP `session/turnStarted` → opencode prompt** (`src/agent-bridge.ts`)
+  - `session/turnStarted { session, turnId, userMessage }` → `POST /session/:id/message`
+  - Convert `IUserMessage` (text + attachments) → opencode prompt format
+  - Handle attachments (file, directory, selection) → opencode file references
+
+- [ ] **TODO: Stream opencode responses → AHP actions**
+  - opencode streams LLM output via SSE/bus events
+  - Map to AHP actions:
+    - Text delta → `session/delta` + `session/responsePart` (markdown)
+    - Reasoning → `session/reasoning` action
+    - Tool call detected → `session/toolCallStart`
+    - Tool call streaming → `session/toolCallDelta`
+    - Tool call complete → `session/toolCallReady` + `session/toolCallComplete`
+    - Usage → `session/usage`
+    - Turn complete → `session/turnComplete`
+  - Assign `partId` for markdown/reasoning parts, track for delta targeting
+
+- [ ] **TODO: Handle turn cancellation** (`src/agent-bridge.ts`)
+  - `session/turnCancelled` → abort opencode `SessionPrompt.cancel()`
+  - Clean up in-flight streaming
+
+- [ ] **TODO: Model selection** (`src/agent-bridge.ts`)
+  - `session/modelChanged` → update opencode session model
+  - Publish available models via `root/agentsChanged`
+
+### Phase 6: Permission Bridge
+
+- [ ] **TODO: Map AHP permission flow ↔ opencode permission system**
+  - AHP: `session/permissionRequest` → user approves/denies → `session/toolCallConfirmed`
+  - opencode: `permission.ask` hook → user approves/denies → tool executes or doesn't
+
+  Bridge mapping:
+  - opencode `permission.ask` event → AHP `session/permissionRequest` notification
+  - AHP `session/toolCallConfirmed` (approve) → opencode `Permission.reply(approve)`
+  - AHP `session/toolCallConfirmed` (deny) → opencode `Permission.reply(deny)`
+
+- [ ] **TODO: Permission request → AHP tool state**
+  - When opencode requests permission: emit `session/toolCallReady` with `status: pending-confirmation`
+  - After resolution: emit `session/toolCallComplete` or transition to cancelled
+
+- [ ] **TODO: Permission patterns**
+  - AHP `IToolCallPendingConfirmationState.confirmationTitle` → opencode permission message
+  - AHP `ToolCallConfirmationReason` mapping: `user-action`, `setting`, `not-needed`
+
+### Phase 7: Protocol Notifications
+
+- [ ] **TODO: Broadcast `notify/sessionAdded`**
+  - When opencode creates a new session → broadcast to all connected clients
+
+- [ ] **TODO: Broadcast `notify/sessionRemoved`**
+  - When opencode deletes a session → broadcast to all connected clients
+
+- [ ] **TODO: Broadcast `notify/authRequired`** (future)
+  - When opencode agent requires auth → emit notification
+
+### Phase 8: Root State
+
+- [ ] **TODO: Publish `root/agentsChanged`**
+  - Announce opencode as an agent provider
+  - Include all available models from opencode config/providers
+  - Include `protectedResources` if any providers need auth
+  - Include `customizations` (Open Plugins references)
+
+- [ ] **TODO: Track `root/activeSessions`**
+  - Count of active (non-disposed) opencode sessions
+
+### Phase 9: Advanced Features
+
+- [ ] **TODO: Steering messages** (`IPendingMessage` with `PendingMessageKind.Steering`)
+  - Inject message into current turn at convenient point
+  - Map to opencode `Bus.publish(TuiEvent.PromptAppend, ...)`
+
+- [ ] **TODO: Queued messages** (`IPendingMessage` with `PendingMessageKind.Queued`)
+  - Auto-start new turn after current one finishes
+  - Handle `session/pendingMessageSet`, `session/pendingMessageRemoved`, `session/queuedMessagesReordered`
+
+- [ ] **TODO: Customizations (Open Plugins)**
+  - Load Open Plugins for sessions
+  - Publish `session/customizationsChanged`
+  - Handle `session/customizationToggled`
+
+- [ ] **TODO: Result confirmation** (`ToolCallStatus.PendingResultConfirmation`)
+  - After tool completes, require user to approve the result before it's sent to LLM
+  - Handle `session/toolCallResultConfirmed`
+
+- [ ] **TODO: Content refs for large outputs**
+  - Store large tool outputs as ContentRef (not inline in state)
+  - Implement `fetchContent` command to retrieve
+
+- [ ] **TODO: Working directory**
+  - `createSession` accepts `workingDirectory` param
+  - `browseDirectory` operates on working directory
+  - opencode tools use working directory as CWD
+
+### Phase 10: Plugin Integration
+
+- [ ] **TODO: Register as opencode plugin** (`src/index.ts`, `src/plugin.ts`)
+  - Implement `Plugin` function signature: `(input: PluginInput) => Promise<Hooks>`
+  - Register config hook: read AHP settings (port, host, etc.)
+  - Register event hooks: subscribe to opencode bus events
+  - Register tool hooks: expose opencode tools as AHP server tools
+
+- [ ] **TODO: Expose AHP WebSocket server on configurable port**
+  - Read port from opencode config: `plugin.agent-host.port` (default 4097)
+  - Bind to host from config: `plugin.agent-host.host` (default localhost)
+  - TLS support (future): `plugin.agent-host.tls`
+
+- [ ] **TODO: Graceful shutdown**
+  - Clean up WebSocket connections on opencode exit
+  - Emit `session/ready` timeout handling
+
+- [ ] **TODO: Logging**
+  - Use opencode `Log` service
+  - Log all JSON-RPC messages at debug level
+  - Log connection open/close with clientId
+
+### Phase 11: Testing
+
+- [ ] **TODO: Port VSCode reducer tests** (`tests/protocol/reducers.test.ts`)
+  - These should be directly portable since reducers are pure functions
+  - Test `rootReducer` with `root/agentsChanged`
+  - Test `sessionReducer` with all 25+ action types
+  - **Exhaustive coverage**: every action type must be tested
+
+- [ ] **TODO: Session lifecycle integration tests** (`tests/integration/session.test.ts`)
+  - `initialize` → `subscribe` → `createSession` → `session/ready`
+  - Multiple concurrent sessions
+  - `disposeSession` → `session/removed` notification
+
+- [ ] **TODO: Turn lifecycle integration tests** (`tests/integration/turn.test.ts`)
+  - `session/turnStarted` → streaming `session/delta` → `session/turnComplete`
+  - Tool call flow: `toolCallStart` → `toolCallDelta` → `toolCallReady` → `toolCallComplete`
+  - Permission flow: `toolCallReady` (pending-confirm) → `session/toolCallConfirmed` (approve) → `toolCallComplete`
+  - Turn cancellation: `session/turnCancelled` → turn aborts
+
+- [ ] **TODO: Reconnection tests** (`tests/integration/reconnect.test.ts`)
+  - Disconnect → reconnect → receive missed actions (within buffer)
+  - Disconnect → long gap → receive fresh snapshots
+  - Reconnect with different subscriptions
+
+- [ ] **TODO: Write-ahead reconciliation tests** (`tests/integration/reconciliation.test.ts`)
+  - Client applies optimistic action, server echoes back
+  - Foreign actions interleave correctly
+  - Rejected actions are reverted
+
+- [ ] **TODO: Tool bridge tests** (`tests/tool-bridge.test.ts`)
+  - opencode tool → AHP `IToolDefinition` mapping for each tool
+  - opencode tool result → AHP `IToolResult` content types
+
+## Key Design Decisions
+
+### 1. Protocol types are manually maintained
+
+VSCode auto-generates types from a separate `agent-host-protocol` repo. We manually port them here since there's no separate package. Keep in sync with VSCode v1 protocol.
+
+### 2. Pure reducers are identical to VSCode
+
+The `rootReducer` and `sessionReducer` are copied verbatim from VSCode (MIT licensed). They're pure functions with no dependencies on opencode internals — they operate only on the AHP state/action types.
+
+### 3. opencode ↔ AHP mapping happens outside the reducer
+
+The reducer handles only AHP state. The `SessionManager` is responsible for translating between opencode concepts and AHP concepts. This keeps the protocol layer clean and testable.
+
+### 4. Tool execution uses opencode's permission system
+
+AHP models permission as a state machine transition (`pending-confirmation` → `running`). opencode models it as a hook. The `PermissionBridge` maps between them.
+
+### 5. Client-provided tools (VSCode-side) not implemented in Phase 1
+
+Phase 1 focuses on opencode as the agent backend with opencode tools. VSCode providing tools to the session is a future phase.
+
+### 6. No filesystem virtualization in Phase 1
+
+`writeFile` and `browseDirectory` operate on the real opencode workspace. Content refs are a Phase 9 feature.
+
+## References
+
+- [VSCode Agent Host Protocol](https://github.com/microsoft/vscode/tree/main/src/vs/platform/agentHost/common/state)
+- [VSCode Agent Host Testing Instructions](https://github.com/microsoft/vscode/blob/main/.github/instructions/agentHostTesting.instructions.md)
+- [opencode Plugin SDK](https://github.com/anomalyco/opencode/tree/main/packages/plugin)
+- [AHP Protocol Specification](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/common/state/protocol.md)
+- [AHP Design Document](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/common/state/design.md)
+
+## License
+
+MIT — same as VSCode and opencode.
