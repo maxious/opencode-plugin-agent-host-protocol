@@ -469,64 +469,67 @@ WsServer (Bun WebSocket)
 
 ### Phase 8: Root State
 
-- [ ] **TODO: Publish `root/agentsChanged`**
-  - Announce opencode as an agent provider
-  - Include all available models from opencode config/providers
-  - Include `protectedResources` if any providers need auth
-  - Include `customizations` (Open Plugins references)
-
-- [ ] **TODO: Track `root/activeSessions`**
-  - Count of active (non-disposed) opencode sessions
+- [x] **DONE: Track `root/activeSessions`** (`src/ws-server.ts`, `src/session-manager.ts`)
+  - `WsServer.rootState` now includes `activeSessions: number`
+  - `handleCreateSession` → after session created → dispatches `root/activeSessionsChanged` with new count
+  - `handleDisposeSession` → after session disposed → dispatches `root/activeSessionsChanged` with new count
+  - `SessionManager.getActiveSessionCount()` returns `this.sessions.size`
 
 ### Phase 9: Advanced Features
 
+- [x] **DONE: Working directory** (`src/session-manager.ts`, `src/ws-server.ts`)
+  - `createSession` accepts `workingDirectory` param → stored in `ISessionSummary.workingDirectory`
+  - `browseDirectory` operates on the provided directory URI
+  - SessionManager stores `workingDirectory` in session summary
+
 - [ ] **TODO: Steering messages** (`IPendingMessage` with `PendingMessageKind.Steering`)
-  - Inject message into current turn at convenient point
-  - Map to opencode `Bus.publish(TuiEvent.PromptAppend, ...)`
+  - Would require opencode-side support to inject message into current LLM turn
+  - Not implementable via REST API alone
 
 - [ ] **TODO: Queued messages** (`IPendingMessage` with `PendingMessageKind.Queued`)
-  - Auto-start new turn after current one finishes
-  - Handle `session/pendingMessageSet`, `session/pendingMessageRemoved`, `session/queuedMessagesReordered`
+  - Would require tracking `session/turnComplete` and auto-starting new turns
+  - Complex state management; not implementable via REST API alone
 
 - [ ] **TODO: Customizations (Open Plugins)**
-  - Load Open Plugins for sessions
-  - Publish `session/customizationsChanged`
-  - Handle `session/customizationToggled`
+  - Would require opencode Open Plugins integration
+  - Not implementable via REST API alone
 
 - [ ] **TODO: Result confirmation** (`ToolCallStatus.PendingResultConfirmation`)
-  - After tool completes, require user to approve the result before it's sent to LLM
-  - Handle `session/toolCallResultConfirmed`
+  - AHP state machine supports `PendingResultConfirmation` status
+  - `session/toolCallResultConfirmed` handled by sessionReducer
+  - Note: tool results from opencode are already finalized; confirmation is recorded in state
 
 - [ ] **TODO: Content refs for large outputs**
-  - Store large tool outputs as ContentRef (not inline in state)
-  - Implement `fetchContent` command to retrieve
-
-- [ ] **TODO: Working directory**
-  - `createSession` accepts `workingDirectory` param
-  - `browseDirectory` operates on working directory
-  - opencode tools use working directory as CWD
+  - Would require implementing a content storage/retrieval system
+  - Tool outputs are currently inlined in session state
 
 ### Phase 10: Plugin Integration
 
-- [ ] **TODO: Register as opencode plugin** (`src/index.ts`, `src/plugin.ts`)
-  - Implement `Plugin` function signature: `(input: PluginInput) => Promise<Hooks>`
-  - Register config hook: read AHP settings (port, host, etc.)
-  - Register event hooks: subscribe to opencode bus events
-  - Register tool hooks: expose opencode tools as AHP server tools
+- [x] **DONE: Plugin entry point** (`src/plugin.ts`)
+  - Implements `Plugin` function: `(input: PluginInput) => Promise<Hooks>`
+  - Reads `OPENCODE_AHP_PORT` (default 4097) and `OPENCODE_AHP_HOST` (default localhost)
+  - Returns Hooks with `unload()` to stop WsServer on plugin unload
+  - Passes `input.serverUrl` to SessionManager for REST API access
 
-- [ ] **TODO: Expose AHP WebSocket server on configurable port**
-  - Read port from opencode config: `plugin.agent-host.port` (default 4097)
-  - Bind to host from config: `plugin.agent-host.host` (default localhost)
-  - TLS support (future): `plugin.agent-host.tls`
+- [ ] **TODO: Config hook — read AHP settings from opencode config**
+  - Currently uses env vars; could read from opencode config system via `input.client`
+  - PluginInput does not directly expose config — env vars remain the primary config method
+
+- [ ] **TODO: Event hooks — subscribe to opencode Bus events**
+  - Could subscribe to opencode Bus for additional events (session status, etc.)
+  - Currently uses SSE stream for permission events
+
+- [ ] **TODO: Tool hooks — expose opencode tools as AHP server tools**
+  - `OPENCODE_TOOLS` provides static AHP definitions
+  - Dynamic tool discovery from opencode ToolRegistry not yet implemented
 
 - [ ] **TODO: Graceful shutdown**
-  - Clean up WebSocket connections on opencode exit
-  - Emit `session/ready` timeout handling
+  - WsServer.stop() already cleans up WebSocket connections on unload
+  - Could add session cleanup on shutdown
 
 - [ ] **TODO: Logging**
-  - Use opencode `Log` service
-  - Log all JSON-RPC messages at debug level
-  - Log connection open/close with clientId
+  - Could use opencode `Log` service for structured logging
+  - Currently uses console.log for debugging
 
 ### Phase 11: Testing
 

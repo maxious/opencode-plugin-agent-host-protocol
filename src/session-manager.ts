@@ -426,4 +426,8 @@ export class SessionManager {
   getOpencodeSessionID(uri: URI): string | undefined {
     return this.uriToSession.get(uri);
   }
+
+  getActiveSessionCount(): number {
+    return this.sessions.size;
+  }
 }

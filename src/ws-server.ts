@@ -77,7 +77,7 @@ function snap(
 
 export class WsServer {
   clients: Map<string, ClientEntry> = new Map();
-  rootState: IRootState = { agents: [] };
+  rootState: IRootState = { agents: [], activeSessions: 0 };
   serverSeq = 0;
   replayBuffer: Array<IActionEnvelope> = [];
 
@@ -533,6 +533,10 @@ export class WsServer {
           workingDirectory: params.workingDirectory,
         },
       );
+      this.dispatchAction({
+        type: ActionType.RootActiveSessionsChanged,
+        activeSessions: this.manager.getActiveSessionCount(),
+      });
       ws.send(serializeResponse(req.id, null));
     } catch (err) {
       ws.send(
@@ -564,6 +568,10 @@ export class WsServer {
 
     try {
       await this.manager.disposeSession(uri);
+      this.dispatchAction({
+        type: ActionType.RootActiveSessionsChanged,
+        activeSessions: this.manager.getActiveSessionCount(),
+      });
       ws.send(serializeResponse(req.id, null));
     } catch (err) {
       ws.send(
