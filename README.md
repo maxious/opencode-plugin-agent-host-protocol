@@ -233,7 +233,8 @@ src/
 │   └── capabilities.ts       # PROTOCOL_VERSION = 1, capabilitiesForVersion()
 ├── json-rpc.ts               # JSON-RPC 2.0 codec: parse, serializeResponse/Error/Notification
 ├── ws-client.ts              # WsClientState: write-ahead reconciliation, dual confirmed/optimistic state
-└── ws-server.ts             # WsServer: Bun WebSocket, request routing, action broadcast
+├── session-manager.ts        # SessionManager: bridges AHP sessions ↔ opencode REST API, NDJSON streaming
+└── ws-server.ts              # WsServer: Bun WebSocket, request routing, action broadcast
 
 tests/                        # (Phase 11)
 ```
@@ -245,15 +246,15 @@ WsServer (Bun WebSocket)
     │
     ├── WsClient[]  (one per connected VSCode instance)
     │       │
-    │       └── SessionClientState (write-ahead reconciliation)
+    │       └── WsClientState (write-ahead reconciliation)
     │               │
     │               └── protocolReducer(state, action) → newState
     │
-SessionManager
-    │
-    ├── opencode sessions ↔ AHP sessions
-    ├── opencode tools → AHP IToolDefinition
-    └── opencode prompt loop ↔ AHP turn lifecycle
+    └── SessionManager  (NOT YET WIRED — in-memory sessions used for now)
+            │
+            ├── opencode sessions ↔ AHP sessions
+            ├── opencode tools → AHP IToolDefinition
+            └── opencode prompt loop ↔ AHP turn lifecycle
 ```
 
 ## TODO List
@@ -318,26 +319,37 @@ SessionManager
 
 ### Phase 3: Session Management
 
-- [ ] **TODO: Implement session manager** (`src/session-manager.ts`)
-  - Create/destroy AHP sessions
-  - Map AHP session URI ↔ opencode session ID
-  - Maintain per-session state (root state, subscription set)
-  - Track `lifecycle: 'creating' | 'ready' | 'creationFailed'`
-  - Implement `createSession` command: create opencode session, emit `session/ready`
-  - Implement `disposeSession` command: close opencode session
-  - Implement `listSessions` command: query opencode sessions
-  - Broadcast `notify/sessionAdded` / `notify/sessionRemoved`
+- [x] **DONE: SessionManager class** (`src/session-manager.ts`)
+  - `createSession(uri, onAction, opts?)` → POST /session/, maps AHP URI ↔ opencode sessionID, emits `session/ready`
+  - `disposeSession(uri)` → DELETE /session/:id, cleans up AbortController
+  - `listSessions()` → GET /session/ → ISessionSummary[]
+  - `fetchTurns(uri, before?, limit?)` → GET /session/:id/message → ITurn[]
+  - `sendMessage(uri, userMessage, onAction)` → POST /session/:id/message with NDJSON streaming, emits full AHP turn lifecycle actions (turnStarted, responsePart/markdown, reasoning, toolCallStart/Ready/Complete, turnComplete)
+  - `cancelTurn(uri)` → AbortController.abort()
+  - `browseDirectory(dirUri)` → /fs/directory → entries
+  - `applyAction(uri, action)` → updates internal ISessionState via sessionReducer
+  - `getSessionState(uri)` → current ISessionState
+  - `getOpencodeSessionID(uri)` → opencode session ID string
 
-- [ ] **TODO: Map opencode session → AHP session state**
-  - Convert opencode `Session.Info` → `ISessionSummary`
-  - Map opencode messages → AHP turns
-  - Map opencode tool results → AHP `IToolCallCompletedState`
-  - Handle turn streaming ( SSE → AHP delta actions)
+- [x] **DONE: NDJSON streaming → AHP actions** (`src/session-manager.ts`)
+  - Text delta → `session/responsePart` (Markdown)
+  - Reasoning → `session/reasoning`
+  - Tool call detected → `session/toolCallStart`
+  - Tool call result → `session/toolCallReady` + `session/toolCallComplete`
+  - Turn complete → `session/turnComplete`
+  - Error/abort → `session/error` / `session/turnCancelled`
 
-- [ ] **TODO: Implement `fetchTurns`** (`src/session-manager.ts`)
-  - Query opencode `Session.messages()`
-  - Convert to AHP `ITurn[]` format
-  - Support `before` cursor + `limit` pagination
+- [x] **DONE: Turn cancellation** (`src/session-manager.ts`)
+  - `cancelTurn(uri)` aborts in-flight streaming request
+
+- [x] **DONE: Browse directory** (`src/session-manager.ts`)
+  - `browseDirectory(dirUri)` → opencode `/fs/directory` API → `{ entries: { name, type }[] }`
+
+- [ ] **TODO: Wire SessionManager into WsServer** (`src/ws-server.ts`)
+  - `WsServer` currently manages sessions in its own `sessions: Map<URI, ISessionState>` (in-memory)
+  - `handleCreateSession` / `handleDisposeSession` / `handleListSessions` / `handleFetchTurns` must call `SessionManager` methods instead
+  - `SessionManager` must be instantiated in `WsServer` constructor and passed in
+  - `onAction` callback from `createSession`/`sendMessage` must call `this.dispatchAction()` to broadcast to subscribed clients
 
 - [ ] **TODO: Implement `fetchContent`** (`src/session-manager.ts`)
   - Resolve `ContentRef` URIs (e.g. `opencode:/<uuid>/content/<id>`)
@@ -346,10 +358,6 @@ SessionManager
 - [ ] **TODO: Implement `writeFile`** (`src/session-manager.ts`)
   - Write content to opencode workspace filesystem
   - Validate URI is within session's working directory
-
-- [ ] **TODO: Implement `browseDirectory`** (`src/session-manager.ts`)
-  - List directory entries for session working directory
-  - Return `{ entries: { name, type: 'file' | 'directory' }[] }`
 
 ### Phase 4: Tool Bridge
 
