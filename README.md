@@ -533,22 +533,28 @@ WsServer (Bun WebSocket)
 
 ### Phase 11: Testing
 
-- [ ] **TODO: Port VSCode reducer tests** (`tests/protocol/reducers.test.ts`)
-  - These should be directly portable since reducers are pure functions
-  - Test `rootReducer` with `root/agentsChanged`
-  - Test `sessionReducer` with all 25+ action types
-  - **Exhaustive coverage**: every action type must be tested
+- [x] **DONE: Reducer tests** (`tests/protocol/reducers.test.ts`)
+  - 35 tests covering `rootReducer` and `sessionReducer`
+  - Tests for all 25+ action types: session lifecycle, turn lifecycle, tool call state machine, pending messages, customizations
+  - Tests for `softAssertNever` unknown-action handling
+  - Tests use vitest with type checking
+
+- [x] **DONE: Action type guard tests** (`tests/protocol/actions.test.ts`)
+  - 25 tests covering `CLIENT_DISPATCHABLE`, `isRootAction`, `isSessionAction`, `isClientDispatchable`
+  - Verifies server-only vs client-dispatchable action classification
 
 - [ ] **TODO: Session lifecycle integration tests** (`tests/integration/session.test.ts`)
   - `initialize` → `subscribe` → `createSession` → `session/ready`
   - Multiple concurrent sessions
   - `disposeSession` → `session/removed` notification
+  - Requires HTTP mock setup for SessionManager REST calls
 
 - [ ] **TODO: Turn lifecycle integration tests** (`tests/integration/turn.test.ts`)
   - `session/turnStarted` → streaming `session/delta` → `session/turnComplete`
   - Tool call flow: `toolCallStart` → `toolCallDelta` → `toolCallReady` → `toolCallComplete`
   - Permission flow: `toolCallReady` (pending-confirm) → `session/toolCallConfirmed` (approve) → `toolCallComplete`
   - Turn cancellation: `session/turnCancelled` → turn aborts
+  - Requires HTTP mock + SSE mock setup
 
 - [ ] **TODO: Reconnection tests** (`tests/integration/reconnect.test.ts`)
   - Disconnect → reconnect → receive missed actions (within buffer)
