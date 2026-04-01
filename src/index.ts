@@ -18,8 +18,12 @@ export { WsServer } from "./ws-server.js";
 
 import { WsServer } from "./ws-server.js";
 
-export function createServer(port?: number, host?: string): WsServer {
-  const server = new WsServer(port, host);
+export function createServer(
+  port?: number,
+  host?: string,
+  serverUrl?: URL,
+): WsServer {
+  const server = new WsServer(port, host, serverUrl);
   server.start();
   return server;
 }

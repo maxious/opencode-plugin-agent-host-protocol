@@ -2,15 +2,8 @@ import type { Server, ServerWebSocket } from "bun";
 import type {
   URI,
   IRootState,
-  ISessionState,
   ISnapshot,
-  ISessionSummary,
-  SessionLifecycle,
-  SessionStatus,
-} from "./protocol/state.js";
-import {
-  SessionLifecycle as Lifecycle,
-  SessionStatus as Status,
+  ISessionState,
 } from "./protocol/state.js";
 import type {
   IStateAction,
@@ -20,28 +13,16 @@ import type {
   IRootAction,
 } from "./protocol/actions.js";
 import {
-  isClientDispatchable,
   isRootAction,
   isSessionAction,
+  CLIENT_DISPATCHABLE,
 } from "./protocol/actions.js";
 import { ActionType } from "./protocol/actions.js";
-import { rootReducer, sessionReducer } from "./protocol/reducers.js";
+import { rootReducer } from "./protocol/reducers.js";
 import {
   PROTOCOL_VERSION,
   MIN_PROTOCOL_VERSION,
 } from "./protocol/capabilities.js";
-import type {
-  IInitializeParams,
-  IReconnectParams,
-  ISubscribeParams,
-  ICreateSessionParams,
-  IDisposeSessionParams,
-  IListSessionsParams,
-  IFetchTurnsParams,
-  IUnsubscribeParams,
-  IDispatchActionParams,
-} from "./protocol/commands.js";
-import { ReconnectResultType } from "./protocol/commands.js";
 import type {
   IAhpRequest,
   IAhpClientNotification,
@@ -52,21 +33,21 @@ import {
   isJsonRpcNotification,
 } from "./protocol/messages.js";
 import type { IProtocolNotification } from "./protocol/notifications.js";
-import { NotificationType } from "./protocol/notifications.js";
 import { AhpErrorCodes, JsonRpcErrorCodes } from "./protocol/errors.js";
 import {
   parse,
   serializeResponse,
   serializeError,
   serializeNotification,
-  validateRequest,
 } from "./json-rpc.js";
 import { WsClientState } from "./ws-client.js";
+import { SessionManager } from "./session-manager.js";
 
 const ROOT: URI = "agenthost:/root";
 const REPLAY_CAP = 100;
 const DEFAULT_PORT = 4097;
 const DEFAULT_HOST = "localhost";
+const DEFAULT_SERVER_URL = "http://localhost:3000";
 
 interface WsData {
   id: string;
@@ -81,7 +62,7 @@ function uid(): string {
   return crypto.randomUUID();
 }
 
-function sessionUri(action: ISessionAction): URI {
+function sessionUriFromAction(action: ISessionAction): URI {
   return (action as { session: URI }).session;
 }
 
@@ -96,19 +77,20 @@ function snap(
 export class WsServer {
   clients: Map<string, ClientEntry> = new Map();
   rootState: IRootState = { agents: [] };
-  sessions: Map<URI, ISessionState> = new Map();
   serverSeq = 0;
   replayBuffer: Array<IActionEnvelope> = [];
 
   port: number;
   host: string;
+  manager: SessionManager;
 
   private server: Server<WsData> | undefined;
   private pending: Map<string, ServerWebSocket<WsData>> = new Map();
 
-  constructor(port?: number, host?: string) {
+  constructor(port?: number, host?: string, serverUrl?: URL) {
     this.port = port ?? DEFAULT_PORT;
     this.host = host ?? DEFAULT_HOST;
+    this.manager = new SessionManager(serverUrl ?? new URL(DEFAULT_SERVER_URL));
   }
 
   start(): void {
@@ -215,6 +197,9 @@ export class WsServer {
       case "fetchTurns":
         this.handleFetchTurns(ws, req as IAhpRequest<"fetchTurns">);
         return;
+      case "browseDirectory":
+        this.handleBrowseDirectory(ws, req as IAhpRequest<"browseDirectory">);
+        return;
       default:
         ws.send(
           serializeError(
@@ -303,11 +288,11 @@ export class WsServer {
     req: IAhpRequest<"reconnect">,
   ): void {
     const params = req.params;
-    const id = params.clientId;
     const gap = this.serverSeq - params.lastSeenServerSeq;
 
-    const existing = this.clients.get(id);
-    const client = existing?.state ?? new WsClientState(id, this.rootState);
+    const existing = this.clients.get(params.clientId);
+    const client =
+      existing?.state ?? new WsClientState(params.clientId, this.rootState);
 
     for (const resource of params.subscriptions) {
       client.addSubscription(resource);
@@ -319,13 +304,13 @@ export class WsServer {
         start >= 0 ? this.replayBuffer.slice(start) : this.replayBuffer.slice();
 
       this.pending.delete(ws.data.id);
-      ws.data.id = id;
-      this.clients.set(id, { ws, state: client });
+      ws.data.id = params.clientId;
+      this.clients.set(params.clientId, { ws, state: client });
       client.serverSeq = this.serverSeq;
 
       ws.send(
         serializeResponse(req.id, {
-          type: ReconnectResultType.Replay,
+          type: "replay" as const,
           actions,
         }),
       );
@@ -343,13 +328,13 @@ export class WsServer {
     }
 
     this.pending.delete(ws.data.id);
-    ws.data.id = id;
-    this.clients.set(id, { ws, state: client });
+    ws.data.id = params.clientId;
+    this.clients.set(params.clientId, { ws, state: client });
     client.serverSeq = this.serverSeq;
 
     ws.send(
       serializeResponse(req.id, {
-        type: ReconnectResultType.Snapshot,
+        type: "snapshot" as const,
         snapshots,
       }),
     );
@@ -409,8 +394,9 @@ export class WsServer {
     if (!entry) return;
 
     const action = notif.params.action as IStateAction;
+    const t = action.type as ActionType;
 
-    if (isSessionAction(action) && !isClientDispatchable(action)) return;
+    if (t.startsWith("session/") && !CLIENT_DISPATCHABLE[t]) return;
 
     this.serverSeq++;
 
@@ -419,15 +405,54 @@ export class WsServer {
       clientSeq: notif.params.clientSeq,
     };
 
-    const envelope: IActionEnvelope = {
-      action,
-      serverSeq: this.serverSeq,
-      origin,
-    };
+    if (t.startsWith("root/")) {
+      const a = action as IRootAction;
+      const env: IActionEnvelope = {
+        action: a,
+        serverSeq: this.serverSeq,
+        origin,
+      };
+      this.applyToRootState(a);
+      this.bufferEnvelope(env);
+      this.broadcastEnvelope(env);
+    } else {
+      const sessAction = action as ISessionAction;
+      const uri = sessionUriFromAction(sessAction);
 
-    this.applyToState(action);
-    this.bufferEnvelope(envelope);
-    this.broadcastEnvelope(envelope);
+      if (t === ActionType.SessionTurnStarted) {
+        const a = sessAction as ISessionAction & {
+          type: ActionType.SessionTurnStarted;
+        };
+        const env: IActionEnvelope = {
+          action: a,
+          serverSeq: this.serverSeq,
+          origin,
+        };
+        this.bufferEnvelope(env);
+        this.broadcastEnvelope(env);
+        this.manager.sendMessage(uri, a.userMessage, (na) =>
+          this.dispatchAction(na),
+        );
+      } else if (t === ActionType.SessionTurnCancelled) {
+        const env: IActionEnvelope = {
+          action: sessAction,
+          serverSeq: this.serverSeq,
+          origin,
+        };
+        this.bufferEnvelope(env);
+        this.broadcastEnvelope(env);
+        this.manager.cancelTurn(uri);
+      } else {
+        const env: IActionEnvelope = {
+          action: sessAction,
+          serverSeq: this.serverSeq,
+          origin,
+        };
+        this.manager.applyAction(uri, sessAction);
+        this.bufferEnvelope(env);
+        this.broadcastEnvelope(env);
+      }
+    }
   }
 
   dispatchAction(action: IStateAction): void {
@@ -439,7 +464,7 @@ export class WsServer {
       origin: undefined,
     };
 
-    this.applyToState(action);
+    this.applyToRootState(action);
     this.bufferEnvelope(envelope);
     this.broadcastEnvelope(envelope);
   }
@@ -451,39 +476,55 @@ export class WsServer {
     }
   }
 
-  handleCreateSession(
+  async handleCreateSession(
     ws: ServerWebSocket<WsData>,
     req: IAhpRequest<"createSession">,
-  ): void {
+  ): Promise<void> {
     const params = req.params;
+    const uri = params.session;
 
-    if (this.sessions.has(params.session)) {
+    if (this.manager.getSessionState(uri)) {
       ws.send(
         serializeError(
           req.id,
           AhpErrorCodes.SessionAlreadyExists,
-          `Session already exists: ${params.session}`,
+          `Session already exists: ${uri}`,
         ),
       );
       return;
     }
 
-    this.createSession(
-      params.session,
-      params.provider,
-      params.model,
-      params.workingDirectory,
-    );
-    ws.send(serializeResponse(req.id, null));
+    try {
+      await this.manager.createSession(
+        uri,
+        (action) => {
+          this.dispatchAction(action);
+        },
+        {
+          provider: params.provider,
+          model: params.model,
+          workingDirectory: params.workingDirectory,
+        },
+      );
+      ws.send(serializeResponse(req.id, null));
+    } catch (err) {
+      ws.send(
+        serializeError(
+          req.id,
+          JsonRpcErrorCodes.InternalError,
+          `Failed to create session: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
+    }
   }
 
-  handleDisposeSession(
+  async handleDisposeSession(
     ws: ServerWebSocket<WsData>,
     req: IAhpRequest<"disposeSession">,
-  ): void {
+  ): Promise<void> {
     const uri = req.params.session;
 
-    if (!this.sessions.has(uri)) {
+    if (!this.manager.getSessionState(uri)) {
       ws.send(
         serializeError(
           req.id,
@@ -494,29 +535,45 @@ export class WsServer {
       return;
     }
 
-    this.disposeSession(uri);
-    ws.send(serializeResponse(req.id, null));
-  }
-
-  handleListSessions(
-    _ws: ServerWebSocket<WsData>,
-    req: IAhpRequest<"listSessions">,
-  ): void {
-    const items: ISessionSummary[] = [];
-    for (const [, session] of this.sessions) {
-      items.push(session.summary);
+    try {
+      await this.manager.disposeSession(uri);
+      ws.send(serializeResponse(req.id, null));
+    } catch (err) {
+      ws.send(
+        serializeError(
+          req.id,
+          JsonRpcErrorCodes.InternalError,
+          `Failed to dispose session: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
     }
-    _ws.send(serializeResponse(req.id, { items }));
   }
 
-  handleFetchTurns(
+  async handleListSessions(
+    ws: ServerWebSocket<WsData>,
+    req: IAhpRequest<"listSessions">,
+  ): Promise<void> {
+    try {
+      const items = await this.manager.listSessions();
+      ws.send(serializeResponse(req.id, { items }));
+    } catch (err) {
+      ws.send(
+        serializeError(
+          req.id,
+          JsonRpcErrorCodes.InternalError,
+          `Failed to list sessions: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
+    }
+  }
+
+  async handleFetchTurns(
     ws: ServerWebSocket<WsData>,
     req: IAhpRequest<"fetchTurns">,
-  ): void {
+  ): Promise<void> {
     const params = req.params;
-    const session = this.sessions.get(params.session);
 
-    if (!session) {
+    if (!this.manager.getSessionState(params.session)) {
       ws.send(
         serializeError(
           req.id,
@@ -527,62 +584,40 @@ export class WsServer {
       return;
     }
 
-    const limit = params.limit ?? 50;
-    let turns = session.turns;
-
-    if (params.before) {
-      const idx = turns.findIndex((t) => t.id === params.before);
-      if (idx > 0) turns = turns.slice(0, idx);
+    try {
+      const result = await this.manager.fetchTurns(
+        params.session,
+        params.before,
+        params.limit,
+      );
+      ws.send(serializeResponse(req.id, result));
+    } catch (err) {
+      ws.send(
+        serializeError(
+          req.id,
+          JsonRpcErrorCodes.InternalError,
+          `Failed to fetch turns: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
     }
-
-    const sliced = turns.slice(-limit);
-    const more = sliced.length < turns.length;
-
-    ws.send(serializeResponse(req.id, { turns: sliced, hasMore: more }));
   }
 
-  createSession(uri: URI, provider?: string, model?: string, dir?: URI): void {
-    const now = Date.now();
-    const session: ISessionState = {
-      summary: {
-        resource: uri,
-        provider: provider ?? "opencode",
-        title: "New Session",
-        status: "idle" as SessionStatus,
-        createdAt: now,
-        modifiedAt: now,
-        model,
-        workingDirectory: dir,
-      },
-      lifecycle: "creating" as SessionLifecycle,
-      turns: [],
-      workingDirectory: dir,
-    };
-
-    this.sessions.set(uri, session);
-
-    this.dispatchAction({
-      type: ActionType.SessionReady,
-      session: uri,
-    });
-
-    this.broadcastNotification({
-      type: NotificationType.SessionAdded,
-      summary: this.sessions.get(uri)!.summary,
-    });
-  }
-
-  disposeSession(uri: URI): void {
-    this.sessions.delete(uri);
-
-    for (const [, entry] of this.clients) {
-      entry.state.removeSubscription(uri);
+  async handleBrowseDirectory(
+    ws: ServerWebSocket<WsData>,
+    req: IAhpRequest<"browseDirectory">,
+  ): Promise<void> {
+    try {
+      const result = await this.manager.browseDirectory(req.params.uri);
+      ws.send(serializeResponse(req.id, result));
+    } catch (err) {
+      ws.send(
+        serializeError(
+          req.id,
+          JsonRpcErrorCodes.InternalError,
+          `Failed to browse directory: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
     }
-
-    this.broadcastNotification({
-      type: NotificationType.SessionRemoved,
-      session: uri,
-    });
   }
 
   private handleClose(ws: ServerWebSocket<WsData>): void {
@@ -596,20 +631,12 @@ export class WsServer {
 
   private stateFor(resource: URI): IRootState | ISessionState | undefined {
     if (resource === ROOT) return this.rootState;
-    return this.sessions.get(resource);
+    return this.manager.getSessionState(resource);
   }
 
-  private applyToState(action: IStateAction): void {
+  private applyToRootState(action: IStateAction): void {
     if (isRootAction(action)) {
       this.rootState = rootReducer(this.rootState, action);
-      return;
-    }
-    if (isSessionAction(action)) {
-      const uri = sessionUri(action);
-      const state = this.sessions.get(uri);
-      if (state) {
-        this.sessions.set(uri, sessionReducer(state, action));
-      }
     }
   }
 
@@ -633,7 +660,7 @@ export class WsServer {
 
   private resourceFor(action: IStateAction): URI {
     if (isRootAction(action)) return ROOT;
-    if (isSessionAction(action)) return sessionUri(action);
+    if (isSessionAction(action)) return sessionUriFromAction(action);
     return ROOT;
   }
 }
